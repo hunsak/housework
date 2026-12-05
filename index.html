@@ -304,6 +304,30 @@
   .sync-status.err{color:var(--rust);}
   .sync-status.ok{color:var(--sage);}
 
+  .search-box{
+    position:relative;margin-top:12px;
+  }
+  .search-box input{
+    width:100%;height:38px;border-radius:12px;padding:0 34px 0 34px;font-size:13.5px;
+    background:var(--surface);border:1px solid var(--border-soft);color:var(--text);
+  }
+  .search-box::before{content:'⌕';position:absolute;left:12px;top:50%;transform:translateY(-52%);color:var(--text-muted);font-size:16px;pointer-events:none;}
+  .search-box .clear{position:absolute;right:6px;top:50%;transform:translateY(-50%);width:28px;height:28px;border:0;background:none;color:var(--text-muted);font-size:16px;cursor:pointer;display:none;}
+  .search-box.has-q .clear{display:block;}
+  .task-memo{font-size:12px;color:var(--text-muted);margin-top:8px;line-height:1.45;word-break:break-all;}
+  .task-memo::before{content:'✎ ';opacity:.6;}
+
+  .toast{
+    position:fixed;left:50%;bottom:calc(24px + env(safe-area-inset-bottom));z-index:70;
+    transform:translate(-50%, 20px);opacity:0;pointer-events:none;
+    display:flex;align-items:center;gap:14px;max-width:calc(100% - 32px);
+    background:var(--surface-2);border:1px solid var(--border);color:var(--text);
+    padding:10px 10px 10px 16px;border-radius:14px;font-size:13px;
+    box-shadow:0 10px 30px rgba(0,0,0,.35);transition:transform .25s var(--ease),opacity .25s;
+  }
+  .toast.show{transform:translate(-50%,0);opacity:1;pointer-events:auto;}
+  .toast button{border:0;background:var(--brass);color:#16191F;font-weight:700;font-size:12.5px;border-radius:9px;padding:8px 12px;cursor:pointer;}
+
   ::-webkit-scrollbar{width:0;height:0;}
   @media (prefers-reduced-motion:reduce){
     *{animation:none !important;transition:none !important;}
@@ -321,6 +345,10 @@
     <button class="icon-btn" id="settingsBtn" aria-label="설정">⚙</button>
   </div>
   <div class="stats-strip" id="statsStrip"></div>
+  <div class="search-box" id="searchBox" style="display:none;">
+    <input type="search" id="searchInput" placeholder="이름·분류·메모 검색" autocomplete="off">
+    <button class="clear" id="searchClear" aria-label="검색어 지우기">×</button>
+  </div>
   <div class="filter-row" id="filterRow"></div>
 </header>
 
@@ -395,6 +423,7 @@
 </div>
 
 <div class="stamp-flash" id="stampFlash"></div>
+<div class="toast" id="toast"><span id="toastText"></span><button id="toastBtn">되돌리기</button></div>
 
 <script>
 /* ---------- 상태 ---------- */
@@ -406,6 +435,7 @@ let currentFilter = 'all';
 let editingTaskId = null;
 let historyTaskId = null;
 let intervalUnit = 7; // days per unit, default 주
+let searchQuery = '';
 
 function loadLocal(){
   try{
@@ -538,6 +568,12 @@ function render(){
   else if(currentFilter==='never') list = list.filter(t=>taskStatus(t).status==='never');
   else if(currentFilter!=='all') list = list.filter(t=>t.category===currentFilter);
 
+  const searchBox = document.getElementById('searchBox');
+  searchBox.style.display = (state.tasks.length >= 5 || searchQuery) ? '' : 'none';
+  searchBox.classList.toggle('has-q', !!searchQuery);
+  const q = searchQuery.trim().toLowerCase();
+  if(q) list = list.filter(t=>[t.name, t.category, t.memo].some(v=>(v||'').toLowerCase().includes(q)));
+
   list.sort((a,b)=> taskStatus(b).ratio - taskStatus(a).ratio);
 
   const container = document.getElementById('taskList');
@@ -545,8 +581,8 @@ function render(){
 
   if(list.length===0){
     if(state.tasks.length){
-      container.innerHTML = `<div class="empty"><b>이 조건에 맞는 항목이 없어요</b>다른 필터를 고르거나 전체를 보세요.<br><button class="btn btn-secondary" id="showAllBtn" style="margin-top:14px;padding:0 18px;flex:none;">전체 보기</button></div>`;
-      document.getElementById('showAllBtn').onclick = ()=>{ currentFilter='all'; render(); };
+      container.innerHTML = `<div class="empty"><b>${q ? '검색 결과가 없어요' : '이 조건에 맞는 항목이 없어요'}</b>${q ? '다른 단어로 찾아보거나 검색을 지우세요.' : '다른 필터를 고르거나 전체를 보세요.'}<br><button class="btn btn-secondary" id="showAllBtn" style="margin-top:14px;padding:0 18px;flex:none;">전체 보기</button></div>`;
+      document.getElementById('showAllBtn').onclick = ()=>{ currentFilter='all'; setSearch(''); };
     } else {
       container.innerHTML = `<div class="empty"><b>기록된 항목이 없어요</b>오른쪽 아래 + 버튼을 눌러<br>반복해야 할 집안일을 등록해보세요.</div>`;
     }
@@ -576,6 +612,7 @@ function render(){
         </div>
         <div class="status-badge ${st.status}">${badgeText}</div>
       </div>
+      ${t.memo ? `<div class="task-memo">${escapeHtml(t.memo)}</div>` : ''}
       <div class="gauge"><div class="gauge-fill ${st.status==='never'?'soon':st.status}" style="width:${pct}%"></div></div>
       <div class="task-meta"><span>${metaLeft}</span><span>${metaRight}</span></div>
       <div class="task-actions">
@@ -603,13 +640,50 @@ document.getElementById('taskList').addEventListener('click', (e)=>{
 });
 
 function markDoneToday(taskId, btnEl){
-  if(doneToday(taskId)){ flashStamp('오늘 이미 완료'); return; }
-  state.completions.push({ id: uid(), taskId, date: todayStr() });
+  if(doneToday(taskId)){
+    const task = state.tasks.find(t=>t.id===taskId);
+    if(confirm(`'${task ? task.name : ''}' 오늘 완료 기록을 취소할까요?`)) removeTodayCompletion(taskId);
+    return;
+  }
+  const rec = { id: uid(), taskId, date: todayStr() };
+  state.completions.push(rec);
   saveLocal();
   render();
   flashStamp();
   syncToGitHubDebounced();
+  const task = state.tasks.find(t=>t.id===taskId);
+  showToast(`'${task ? task.name : ''}' 완료 기록됨`, ()=>{
+    state.completions = state.completions.filter(c=>c.id!==rec.id);
+    saveLocal(); render(); syncToGitHubDebounced();
+  });
 }
+function removeTodayCompletion(taskId){
+  const today = todayStr();
+  state.completions = state.completions.filter(c=>!(c.taskId===taskId && c.date===today));
+  saveLocal(); render(); syncToGitHubDebounced();
+  flashStamp('완료 취소됨');
+}
+
+let toastTimer = null;
+function showToast(text, onUndo){
+  const el = document.getElementById('toast');
+  document.getElementById('toastText').textContent = text;
+  const btn = document.getElementById('toastBtn');
+  btn.style.display = onUndo ? '' : 'none';
+  btn.onclick = ()=>{ hideToast(); if(onUndo) onUndo(); };
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(hideToast, 5000);
+}
+function hideToast(){ clearTimeout(toastTimer); document.getElementById('toast').classList.remove('show'); }
+
+function setSearch(v){
+  searchQuery = v;
+  document.getElementById('searchInput').value = v;
+  render();
+}
+document.getElementById('searchInput').addEventListener('input', e=>{ searchQuery = e.target.value; render(); });
+document.getElementById('searchClear').onclick = ()=>{ setSearch(''); document.getElementById('searchInput').focus(); };
 
 function flashStamp(text){
   const holder = document.getElementById('stampFlash');
