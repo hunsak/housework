@@ -669,7 +669,8 @@ function currentSettingsFromForm(){
 
 async function githubGetFile(s){
   const url = `https://api.github.com/repos/${s.repo}/contents/data.json?ref=${encodeURIComponent(s.branch)}`;
-  const res = await fetch(url, { headers: { 'Authorization': `token ${s.token}`, 'Accept':'application/vnd.github+json' } });
+  // 브라우저 캐시를 쓰면 옛 sha로 저장하다 거절되므로 no-store
+  const res = await fetch(url, { headers: { 'Authorization': `token ${s.token}`, 'Accept':'application/vnd.github+json' }, cache:'no-store' });
   if(res.status===404) return { exists:false, sha:null, data:null };
   if(!res.ok) throw new Error('불러오기 실패 ('+res.status+')');
   const json = await res.json();
@@ -689,8 +690,112 @@ async function githubPutFile(s, dataObj, sha){
     headers: { 'Authorization': `token ${s.token}`, 'Accept':'application/vnd.github+json', 'Content-Type':'application/json' },
     body: JSON.stringify(body)
   });
-  if(!res.ok){ const t = await res.text(); throw new Error('저장 실패 ('+res.status+') '+t); }
+  if(!res.ok){
+    const t = await res.text();
+    const e = new Error('저장 실패 ('+res.status+') '+t);
+    e.status = res.status;
+    throw e;
+  }
   return res.json();
+}
+
+/* ---------- 병합 (여행일지와 같은 3-way 방식) ----------
+   base = 마지막으로 GitHub와 맞춘 값. base와 비교해 이 기기에서 바꾼 것만 원격 데이터 위에 얹는다.
+   같은 항목을 양쪽에서 바꿨으면 이 기기 것이 이기고, 다른 기기에서 추가·삭제한 것은 그대로 살아남는다. */
+const LS_BASE = 'household-log-base-v1';
+let base = loadBase();
+function loadBase(){
+  try{ return JSON.parse(localStorage.getItem(LS_BASE) || 'null'); }catch(e){ return null; }
+}
+function saveBase(){
+  localStorage.setItem(LS_BASE, JSON.stringify(base));
+}
+function clone(o){ return JSON.parse(JSON.stringify(o)); }
+function stable(v){
+  if(v === undefined) return 'u';
+  if(v === null || typeof v !== 'object') return JSON.stringify(v);
+  if(Array.isArray(v)) return '[' + v.map(stable).join(',') + ']';
+  return '{' + Object.keys(v).sort().map(k=> JSON.stringify(k) + ':' + stable(v[k])).join(',') + '}';
+}
+function jeq(a, b){ return stable(a) === stable(b); }
+function mergeById(baseArr, localArr, remoteArr){
+  const toMap = arr => { const m = {}; (arr||[]).forEach(x=>{ if(x && x.id) m[x.id] = x; }); return m; };
+  const b = toMap(baseArr), l = toMap(localArr), out = toMap(clone(remoteArr || []));
+  new Set([...Object.keys(b), ...Object.keys(l)]).forEach(id=>{
+    if(!jeq(b[id], l[id])){
+      if(l[id] === undefined) delete out[id]; else out[id] = clone(l[id]);
+    }
+  });
+  const order = [];
+  (remoteArr||[]).concat(localArr||[]).forEach(x=>{ if(x && x.id && out[x.id] && !order.includes(x.id)) order.push(x.id); });
+  return order.map(id=>out[id]);
+}
+function pickData(d){ return { tasks: (d && d.tasks) || [], completions: (d && d.completions) || [] }; }
+function threeWay(b, l, r){
+  b = pickData(b); l = pickData(l); r = pickData(r);
+  return { tasks: mergeById(b.tasks, l.tasks, r.tasks), completions: mergeById(b.completions, l.completions, r.completions) };
+}
+function hasPendingChanges(){
+  const cur = pickData(state);
+  if(!base) return cur.tasks.length > 0 || cur.completions.length > 0;
+  return !jeq(pickData(base), cur);
+}
+// 원격 값을 받아 내 변경과 합친다. 그 사이 이 기기에서 바꾼 것도 지켜진다.
+function adoptRemote(remoteData){
+  state = threeWay(base, state, remoteData);
+  base = clone(pickData(remoteData));
+  saveLocal();
+  saveBase();
+  render();
+  if(historyTaskId && document.getElementById('histOverlay').classList.contains('show')) renderHistory();
+}
+
+let saving = false, saveQueued = false, syncTimer = null;
+
+async function syncFromGitHub(){
+  const s = loadSettings();
+  if(!s.token || !s.repo || saving) return;
+  const remote = await githubGetFile(s);
+  if(remote.exists && remote.data) adoptRemote(remote.data);
+  if(hasPendingChanges()) flushSave();
+}
+
+// 저장은 한 번에 하나씩. 저장 직전에 최신 원격 값을 받아 내 변경만 얹어서 올린다.
+async function attemptSave(s, n){
+  try{
+    const remote = await githubGetFile(s);
+    const merged = threeWay(base, state, remote.exists ? remote.data : null);
+    await githubPutFile(s, merged, remote.exists ? remote.sha : null);
+    adoptRemote(merged);
+  }catch(err){
+    if(n < 2 && (err.status===409 || err.status===422)) return attemptSave(s, n+1);
+    throw err;
+  }
+}
+async function flushSave(){
+  clearTimeout(syncTimer); syncTimer = null;
+  const s = loadSettings();
+  if(!s.token || !s.repo || !hasPendingChanges()) return;
+  if(saving){ saveQueued = true; return; }
+  saving = true; saveQueued = false;
+  let ok = false;
+  try{
+    await attemptSave(s, 0);
+    ok = true;
+  }catch(err){
+    console.warn('sync failed', err);
+    syncTimer = setTimeout(flushSave, 15000); // 변경은 기기에 보관되어 있고 자동으로 다시 시도
+  }finally{
+    saving = false;
+  }
+  if(ok && (saveQueued || hasPendingChanges())) flushSave();
+}
+// 모든 변경 뒤에 호출됨 (기기 저장은 saveLocal이 이미 함)
+function syncToGitHubDebounced(){
+  const s = loadSettings();
+  if(!s.token || !s.repo) return;
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(flushSave, 1200);
 }
 
 document.getElementById('testSyncBtn').onclick = async ()=>{
@@ -700,13 +805,13 @@ document.getElementById('testSyncBtn').onclick = async ()=>{
   statusEl.textContent = '연결 확인 중...';
   try{
     const remote = await githubGetFile(s);
+    const prev = loadSettings();
+    // 다른 저장소로 바꾸면 예전 기준값은 의미가 없으므로 버린다(삭제가 잘못 전파되지 않게)
+    if(prev.repo !== s.repo || prev.branch !== s.branch){ base = null; saveBase(); }
     saveSettings(s);
-    if(!remote.exists){
-      await githubPutFile(s, state, null);
-      statusEl.textContent = '연결 성공 · 새 데이터 파일 생성됨';
-    } else {
-      statusEl.textContent = '연결 성공 · 저장소 확인됨';
-    }
+    if(remote.exists && remote.data) adoptRemote(remote.data);
+    if(hasPendingChanges()) await flushSave();
+    statusEl.textContent = remote.exists ? '연결 성공 · 저장소 확인됨' : '연결 성공 · 새 데이터 파일 생성됨';
     statusEl.classList.add('ok');
   }catch(err){
     statusEl.textContent = String(err.message || err);
@@ -723,9 +828,8 @@ document.getElementById('pullSyncBtn').onclick = async ()=>{
   try{
     const remote = await githubGetFile(s);
     if(remote.exists && remote.data){
-      state = remote.data;
-      saveLocal();
-      render();
+      adoptRemote(remote.data); // 통째로 바꾸지 않고, 아직 안 올라간 이 기기 기록과 합친다
+      if(hasPendingChanges()) flushSave();
       statusEl.textContent = '최신 데이터를 불러왔어요';
       statusEl.classList.add('ok');
     } else {
@@ -737,34 +841,13 @@ document.getElementById('pullSyncBtn').onclick = async ()=>{
   }
 };
 
-let syncTimer = null;
-function syncToGitHubDebounced(){
-  const s = loadSettings();
-  if(!s.token || !s.repo) return;
-  clearTimeout(syncTimer);
-  syncTimer = setTimeout(async ()=>{
-    try{
-      const remote = await githubGetFile(s);
-      await githubPutFile(s, state, remote.exists ? remote.sha : null);
-    }catch(err){
-      console.warn('sync failed', err);
-    }
-  }, 1200);
-}
-
-/* ---------- 초기 로드: 원격 데이터 있으면 자동 불러오기 ---------- */
-(async function initSync(){
-  const s = loadSettings();
-  if(!s.token || !s.repo) return;
-  try{
-    const remote = await githubGetFile(s);
-    if(remote.exists && remote.data){
-      state = remote.data;
-      saveLocal();
-      render();
-    }
-  }catch(e){ /* 조용히 무시, 로컬 데이터로 계속 */ }
-})();
+/* ---------- 앱을 열거나 다시 볼 때: 원격과 합치기 (통째로 덮어쓰지 않음) ---------- */
+syncFromGitHub().catch(()=>{ /* 오프라인 등: 로컬 데이터로 계속, 나중에 다시 시도 */ });
+document.addEventListener('visibilitychange', ()=>{
+  if(document.visibilityState === 'hidden'){ flushSave(); return; }
+  if(hasPendingChanges()) flushSave(); else syncFromGitHub().catch(()=>{});
+});
+window.addEventListener('online', ()=> flushSave());
 
 /* ---------- PWA ---------- */
 if('serviceWorker' in navigator){
