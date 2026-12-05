@@ -186,6 +186,10 @@
   .btn:active{transform:scale(.96);filter:brightness(.92);}
   .btn-done{background:var(--sage);color:#101410;box-shadow:0 4px 14px -6px rgba(127,168,134,.6);}
   .btn-done:active{background:var(--sage-dim);}
+  .btn-done.is-done{background:transparent;color:var(--sage);border:1px solid rgba(127,168,134,.5);box-shadow:none;}
+  .stat-chip.never::after{background:var(--text-muted);}
+  .stat-chip.never .n{color:var(--text-muted);}
+  .stat-chip.never.active{background:rgba(140,146,160,0.16);border-color:rgba(140,146,160,.6);}
   .btn-hist{background:var(--surface-2);color:var(--text-muted);border:1px solid var(--border-soft);flex:0 0 44px;font-size:15px;}
 
   .empty{
@@ -440,16 +444,37 @@ function lastCompletion(taskId){
   const list = state.completions.filter(c=>c.taskId===taskId).sort((a,b)=>b.date.localeCompare(a.date));
   return list.length ? list[0].date : null;
 }
+// "n개월" 주기는 30일 고정이 아니라 달력 기준으로 계산 (12개월 = 정확히 1년 뒤)
+function taskMonths(task){
+  if(task.intervalMonths) return task.intervalMonths;
+  return (task.intervalDays >= 30 && task.intervalDays % 30 === 0) ? task.intervalDays/30 : 0;
+}
+function nextDueDate(task, last){
+  const months = taskMonths(task);
+  return months ? addMonths(last, months) : addDays(last, task.intervalDays);
+}
 function taskStatus(task){
   const last = lastCompletion(task.id);
   if(!last) return { status:'never', ratio:1, daysSince:null, nextDue:null };
   const daysSince = daysBetween(last, todayStr());
-  const ratio = daysSince / task.intervalDays;
+  const nextDue = nextDueDate(task, last);
+  const period = Math.max(1, daysBetween(last, nextDue));
+  const ratio = daysSince / period;
   let status = 'ok';
   if(ratio >= 1) status = 'overdue';
   else if(ratio >= 0.75) status = 'soon';
-  const nextDue = addDays(last, task.intervalDays);
   return { status, ratio, daysSince, nextDue, last };
+}
+function addMonths(dateStr, n){
+  const [y,m,d] = dateStr.split('-').map(Number);
+  const target = new Date(y, m-1+n, 1);
+  const lastDay = new Date(target.getFullYear(), target.getMonth()+1, 0).getDate();
+  target.setDate(Math.min(d, lastDay));
+  return target.getFullYear()+'-'+String(target.getMonth()+1).padStart(2,'0')+'-'+String(target.getDate()).padStart(2,'0');
+}
+function doneToday(taskId){
+  const today = todayStr();
+  return state.completions.some(c=>c.taskId===taskId && c.date===today);
 }
 function addDays(dateStr, n){
   const d = new Date(dateStr+'T00:00:00');
@@ -483,17 +508,20 @@ function render(){
     filterRow.appendChild(el);
   });
 
-  let overdueN=0, soonN=0, okN=0;
+  let overdueN=0, soonN=0, okN=0, neverN=0;
   state.tasks.forEach(t=>{
     const s = taskStatus(t).status;
     if(s==='overdue') overdueN++;
     else if(s==='soon') soonN++;
     else if(s==='ok') okN++;
+    else if(s==='never') neverN++;
   });
+  if(currentFilter==='never' && neverN===0) currentFilter = 'all';
   document.getElementById('statsStrip').innerHTML = `
     <div class="stat-chip overdue${currentFilter==='overdue' ? ' active' : ''}" data-status="overdue"><div class="n">${overdueN}</div><div class="l">기한초과</div></div>
     <div class="stat-chip soon${currentFilter==='soon' ? ' active' : ''}" data-status="soon"><div class="n">${soonN}</div><div class="l">곧 해야함</div></div>
     <div class="stat-chip ok${currentFilter==='ok' ? ' active' : ''}" data-status="ok"><div class="n">${okN}</div><div class="l">여유있음</div></div>
+    ${neverN ? `<div class="stat-chip never${currentFilter==='never' ? ' active' : ''}" data-status="never"><div class="n">${neverN}</div><div class="l">기록없음</div></div>` : ''}
   `;
   document.querySelectorAll('.stat-chip').forEach(el=>{
     el.onclick = ()=>{
@@ -507,6 +535,7 @@ function render(){
   if(currentFilter==='overdue') list = list.filter(t=>taskStatus(t).status==='overdue');
   else if(currentFilter==='soon') list = list.filter(t=>taskStatus(t).status==='soon');
   else if(currentFilter==='ok') list = list.filter(t=>taskStatus(t).status==='ok');
+  else if(currentFilter==='never') list = list.filter(t=>taskStatus(t).status==='never');
   else if(currentFilter!=='all') list = list.filter(t=>t.category===currentFilter);
 
   list.sort((a,b)=> taskStatus(b).ratio - taskStatus(a).ratio);
@@ -515,7 +544,12 @@ function render(){
   container.innerHTML = '';
 
   if(list.length===0){
-    container.innerHTML = `<div class="empty"><b>기록된 항목이 없어요</b>오른쪽 아래 + 버튼을 눌러<br>반복해야 할 집안일을 등록해보세요.</div>`;
+    if(state.tasks.length){
+      container.innerHTML = `<div class="empty"><b>이 조건에 맞는 항목이 없어요</b>다른 필터를 고르거나 전체를 보세요.<br><button class="btn btn-secondary" id="showAllBtn" style="margin-top:14px;padding:0 18px;flex:none;">전체 보기</button></div>`;
+      document.getElementById('showAllBtn').onclick = ()=>{ currentFilter='all'; render(); };
+    } else {
+      container.innerHTML = `<div class="empty"><b>기록된 항목이 없어요</b>오른쪽 아래 + 버튼을 눌러<br>반복해야 할 집안일을 등록해보세요.</div>`;
+    }
     return;
   }
 
@@ -532,6 +566,7 @@ function render(){
 
     const metaLeft = st.last ? `최근 ${fmtDate(st.last)} · ${st.daysSince}일 지남` : '아직 기록 없음';
     const metaRight = st.nextDue ? `다음 ${fmtDate(st.nextDue)}` : intervalLabel(t.intervalDays);
+    const isDoneToday = doneToday(t.id);
 
     card.innerHTML = `
       <div class="task-top">
@@ -544,7 +579,7 @@ function render(){
       <div class="gauge"><div class="gauge-fill ${st.status==='never'?'soon':st.status}" style="width:${pct}%"></div></div>
       <div class="task-meta"><span>${metaLeft}</span><span>${metaRight}</span></div>
       <div class="task-actions">
-        <button class="btn btn-done" data-action="done" data-id="${t.id}">오늘 완료</button>
+        <button class="btn btn-done${isDoneToday?' is-done':''}" data-action="done" data-id="${t.id}">${isDoneToday?'오늘 완료함 ✓':'오늘 완료'}</button>
         <button class="btn btn-hist" data-action="hist" data-id="${t.id}">≡</button>
         <button class="btn btn-hist" data-action="edit" data-id="${t.id}">✎</button>
       </div>
@@ -568,6 +603,7 @@ document.getElementById('taskList').addEventListener('click', (e)=>{
 });
 
 function markDoneToday(taskId, btnEl){
+  if(doneToday(taskId)){ flashStamp('오늘 이미 완료'); return; }
   state.completions.push({ id: uid(), taskId, date: todayStr() });
   saveLocal();
   render();
@@ -575,11 +611,11 @@ function markDoneToday(taskId, btnEl){
   syncToGitHubDebounced();
 }
 
-function flashStamp(){
+function flashStamp(text){
   const holder = document.getElementById('stampFlash');
   const mark = document.createElement('div');
   mark.className = 'mark';
-  mark.textContent = '완료 기록됨';
+  mark.textContent = text || '완료 기록됨';
   holder.innerHTML = '';
   holder.appendChild(mark);
   setTimeout(()=>{ holder.innerHTML=''; }, 550);
@@ -599,7 +635,7 @@ function openTaskSheet(taskId){
     document.getElementById('f_memo').value = t.memo || '';
     // interval unit 추정
     let unit = 1, val = t.intervalDays;
-    if(t.intervalDays % 30 === 0){ unit = 30; val = t.intervalDays/30; }
+    if(taskMonths(t)){ unit = 30; val = taskMonths(t); }
     else if(t.intervalDays % 7 === 0){ unit = 7; val = t.intervalDays/7; }
     document.getElementById('f_interval').value = val;
     setUnit(unit);
@@ -636,8 +672,11 @@ document.getElementById('saveTaskBtn').onclick = ()=>{
   if(editingTaskId){
     const t = state.tasks.find(x=>x.id===editingTaskId);
     t.name = name; t.category = category; t.memo = memo; t.intervalDays = intervalDays;
+    if(intervalUnit===30) t.intervalMonths = val; else delete t.intervalMonths;
   } else {
-    state.tasks.push({ id: uid(), name, category, memo, intervalDays, createdAt: todayStr() });
+    const nt = { id: uid(), name, category, memo, intervalDays, createdAt: todayStr() };
+    if(intervalUnit===30) nt.intervalMonths = val;
+    state.tasks.push(nt);
   }
   saveLocal();
   closeOverlay('taskOverlay');
@@ -667,9 +706,10 @@ function openHistory(taskId){
 function renderHistory(){
   const list = state.completions.filter(c=>c.taskId===historyTaskId).sort((a,b)=>b.date.localeCompare(a.date));
 
+  const dates = Array.from(new Set(list.map(c=>c.date))); // 같은 날 중복 기록은 간격 계산에서 한 번만
   let gaps = [];
-  for(let i=0;i<list.length-1;i++){
-    gaps.push(daysBetween(list[i+1].date, list[i].date));
+  for(let i=0;i<dates.length-1;i++){
+    gaps.push(daysBetween(dates[i+1], dates[i]));
   }
   const avgGap = gaps.length ? Math.round(gaps.reduce((a,b)=>a+b,0)/gaps.length) : null;
 
@@ -703,6 +743,7 @@ document.getElementById('histList').addEventListener('click', (e)=>{
 document.getElementById('addHistBtn').onclick = ()=>{
   const date = document.getElementById('f_histdate').value;
   if(!date) return;
+  if(state.completions.some(c=>c.taskId===historyTaskId && c.date===date)){ alert('그 날짜에는 이미 완료 기록이 있어요.'); return; }
   state.completions.push({ id: uid(), taskId: historyTaskId, date });
   saveLocal();
   renderHistory();
@@ -921,14 +962,18 @@ window.addEventListener('online', ()=> flushSave());
 
 /* ---------- PWA ---------- */
 if('serviceWorker' in navigator){
-  const swCode = `
-    self.addEventListener('fetch', e=>{});
-  `;
-  const blob = new Blob([swCode], {type:'application/javascript'});
-  navigator.serviceWorker.register(URL.createObjectURL(blob)).catch(()=>{});
+  navigator.serviceWorker.register('./sw.js').catch(()=>{});
 }
 
 render();
+
+/* ---------- 켜 둔 채 날짜가 바뀌면 "오늘" 기준 다시 계산 ---------- */
+let lastRenderedDay = todayStr();
+function refreshIfNewDay(){
+  if(todayStr() !== lastRenderedDay){ lastRenderedDay = todayStr(); render(); }
+}
+setInterval(refreshIfNewDay, 60000);
+document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) refreshIfNewDay(); });
 </script>
 </body>
 </html>
