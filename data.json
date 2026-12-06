@@ -119,6 +119,15 @@
       "memo": "",
       "intervalDays": 90,
       "createdAt": "2026-09-19"
+    },
+    {
+      "id": "mxb3iw7zgm650",
+      "name": "샤워가운세탁",
+      "category": "세탁",
+      "memo": "",
+      "intervalDays": 60,
+      "createdAt": "2026-12-06",
+      "intervalMonths": 2
     }
   ],
   "completions": [
